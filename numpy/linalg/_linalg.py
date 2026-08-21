@@ -2565,6 +2565,36 @@ def _multi_svd_norm(x, row_axis, col_axis, op, initial=None):
     return result
 
 
+
+def _norm2_scaled(x, axis=None, keepdims=False):
+    """2-norm computed with magnitude scaling (LAPACK dnrm2 style).
+
+    Avoids intermediate overflow in the sum of squares for low-precision
+    dtypes such as float16 (gh-32372).  Each element is divided by the
+    maximum absolute value along ``axis`` before squaring, so every
+    squared term is bounded by one and the result is rescaled back.
+    """
+    absx = abs(x)
+    scale = absx.max(axis=axis, keepdims=True, initial=0)
+    # Avoid division by zero for all-zero slices; the result is 0 there.
+    safe_scale = scale + (scale == 0)
+    scaled = x / safe_scale
+    if isComplexType(x.dtype.type):
+        sq = scaled.real * scaled.real + scaled.imag * scaled.imag
+    else:
+        sq = scaled * scaled
+    ret = sqrt(add.reduce(sq, axis=axis, keepdims=True)) * scale
+    if not keepdims:
+        if axis is None:
+            ret = ret.reshape(())
+        else:
+            # Normalize negative axes for reshape.
+            pos_axis = tuple(a if a >= 0 else a + x.ndim for a in axis)
+            ret = ret.reshape(tuple(
+                s for i, s in enumerate(x.shape) if i not in pos_axis))
+    return ret
+
+
 def _norm_dispatcher(x, ord=None, axis=None, keepdims=None):
     return (x,)
 
@@ -2733,13 +2763,19 @@ def norm(x, ord=None, axis=None, keepdims=False):
             (ord == 2 and ndim == 1)
         ):
             x = x.ravel(order='K')
-            if isComplexType(x.dtype.type):
+            if x.dtype.itemsize <= 4:
+                # Low-precision dtypes (float16/float32) overflow in the
+                # sum of squares even when the true norm is representable;
+                # scale by the max magnitude (LAPACK dnrm2 style).
+                ret = _norm2_scaled(x)
+            elif isComplexType(x.dtype.type):
                 x_real = x.real
                 x_imag = x.imag
                 sqnorm = x_real.dot(x_real) + x_imag.dot(x_imag)
+                ret = sqrt(sqnorm)
             else:
                 sqnorm = x.dot(x)
-            ret = sqrt(sqnorm)
+                ret = sqrt(sqnorm)
             if keepdims:
                 ret = ret.reshape(ndim * [1])
             return ret
@@ -2774,6 +2810,8 @@ def norm(x, ord=None, axis=None, keepdims=False):
             return add.reduce(abs(x), axis=axis, keepdims=keepdims)
         elif ord is None or ord == 2:
             # special case for speedup
+            if x.dtype.itemsize <= 4:
+                return _norm2_scaled(x, axis=axis, keepdims=keepdims)
             s = (x.conj() * x).real
             return sqrt(add.reduce(s, axis=axis, keepdims=keepdims))
         # None of the str-type keywords for ord ('fro', 'nuc')
@@ -2813,7 +2851,10 @@ def norm(x, ord=None, axis=None, keepdims=False):
                 row_axis -= 1
             ret = add.reduce(abs(x), axis=col_axis).min(axis=row_axis)
         elif ord in [None, 'fro', 'f']:
-            ret = sqrt(add.reduce((x.conj() * x).real, axis=axis))
+            if x.dtype.itemsize <= 4:
+                ret = _norm2_scaled(x, axis=axis, keepdims=False)
+            else:
+                ret = sqrt(add.reduce((x.conj() * x).real, axis=axis))
         elif ord == 'nuc':
             ret = _multi_svd_norm(x, row_axis, col_axis, sum, 0)
         else:
