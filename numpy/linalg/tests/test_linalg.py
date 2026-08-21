@@ -1652,6 +1652,37 @@ class TestNorm_NonSystematic:
         d = d.astype(np.complex64)
         old_assert_almost_equal(np.linalg.norm(d, ord=3), res, decimal=5)
 
+    def test_float16_2norm_no_intermediate_overflow(self):
+        # gh-32372: the naive sum-of-squares overflows float16 even when
+        # the true norm is representable; use LAPACK dnrm2-style scaling.
+        x = np.array([200, 200, 200], dtype=np.float16)
+        res = norm(x)
+        assert_(np.isfinite(res))
+        assert_allclose(res, 346.4102, rtol=2e-2)
+        assert_equal(res.dtype, np.float16)
+        # axis=1 (vector norms along rows)
+        A = np.array([[200, 200], [300, 400]], dtype=np.float16)
+        res = norm(A, axis=1)
+        assert_(np.all(np.isfinite(res)))
+        assert_allclose(res, [282.8427, 500.0], rtol=2e-2)
+        # axis=0 (vector norms along columns)
+        res = norm(A, axis=0)
+        assert_(np.all(np.isfinite(res)))
+        assert_allclose(res, [360.5551, 447.2136], rtol=2e-2)
+        # keepdims
+        res = norm(A, axis=1, keepdims=True)
+        assert_(np.isfinite(res[0, 0]))
+        assert_allclose(res, [[282.8427], [500.0]], rtol=2e-2)
+        # Frobenius norm
+        res = norm(A)
+        assert_(np.isfinite(res))
+        assert_allclose(res, 574.456, rtol=2e-2)
+        # float32 should also use the scaled path; verify a large value
+        big = np.array([1e8, 1e8, 1e8], dtype=np.float32)
+        res = norm(big)
+        assert_(np.isfinite(res))
+        assert_allclose(res, 1.7320508e8, rtol=2e-2)
+
 
 # Separate definitions so we can use them for matrix tests.
 class _TestNormDoubleBase(_TestNormBase):
